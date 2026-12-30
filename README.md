@@ -538,6 +538,86 @@ the command you ran and the error. Issues are for problems with the kit. Run you
 quick start above; requests like "find me hotels in Hamburg" are closed without action.
 Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).
 
+## Additional Tools & Extensions
+
+The following standalone tools and contact-extraction improvements are included alongside the core kit:
+
+- **Docker/Podman healthcheck (`docker-compose.yml`)**: Polls `http://localhost:8080/api/v1/jobs` so `docker compose up --wait` waits until the engine is ready.
+- **WhatsApp & phone extraction (`extract_phone`)**: Separates `wa.me` / WhatsApp links from `tel:` links into `(phone, whatsapp)` E.164 strings.
+- **Neighbourhood discovery (`fetch_neighborhoods`)**: Samples a city's bounding box via Nominatim reverse-geocoding to collect deduplicated suburb/neighbourhood names.
+- **Cross-run deduplication helper (`load_seen_ids`)**: Reads `place_id` / `cid` / `link` (or `title|address` fallback) keys from an existing CSV.
+- **Standalone deep enricher (`scripts/enrich.py`)**: Decouples deep website crawling from Google Maps grid scraping (`--maps-only`), with business-affinity filtering, cross-row scrubbing, brochure/info PDF extraction, SPA JS-bundle scanning, and `email_confidence` scoring.
+- **SMTP outreach helper (`scripts/send_outreach.py`)**: Sends personalized HTML email campaigns from scraped CSVs via SMTP with in-session deduplication, contact scrubbing, and confidence filtering.
+
+### Running with Podman (No Compose)
+
+From the repository root:
+
+```bash
+# 1. Build the image
+podman build -t google-maps-scraper .
+
+# 2. Run the container
+podman run -d \
+  --name google-maps-scraper \
+  --init \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v engine_data:/kit/.engine/data \
+  google-maps-scraper
+```
+
+*(Or run the engine directly without containers: `python3 scripts/engine.py start`.)*
+
+### Decoupled Workflow: Grid Scrape → Deep Website Enrichment → Email Outreach
+
+Grid scraping and website contact extraction can be run, tuned, and resumed independently:
+
+```bash
+# 1. Google Maps grid scrape ONLY (fast, skips website crawling)
+python3 scripts/scrape.py --city "Austin, TX" --grid 6 --depth 10 --maps-only --out leads_raw.csv "coffee shops"
+
+# 2. Standalone deep website enrichment (scans contact, about, team, locations &
+#    policy pages, iframes, sitemap.xml, JSON-LD, Cloudflare, CSS/JS obfuscation,
+#    and brochure/info PDFs; extracts emails, phones, WhatsApp, addresses & socials,
+#    then runs business-affinity + cross-row scrubbing)
+python3 scripts/enrich.py \
+  --in leads_raw.csv \
+  --out leads_enriched.csv \
+  --max-pages 12 \
+  --workers 12 \
+  --verify-emails
+
+# 3. Test your email campaign (dry-run or single recipient)
+python3 scripts/send_outreach.py --csv leads_enriched.csv --template path/to/template.html --min-confidence medium --dry-run
+python3 scripts/send_outreach.py --to you@example.com --template path/to/template.html --sender-email sender@example.com --smtp-host smtp.example.com
+
+# 4. Send campaign
+python3 scripts/send_outreach.py \
+  --csv leads_enriched.csv \
+  --template path/to/template.html \
+  --subject "Hello {{title}}" \
+  --sender-email sender@example.com \
+  --smtp-host smtp.example.com \
+  --min-confidence medium \
+  --limit 25 --min-delay 30 --max-delay 60 --log outreach_sent.json
+```
+
+**`scripts/enrich.py` flags:**
+- `--in FILE` (required): input CSV or JSON from `scripts/scrape.py`
+- `--out FILE`: output CSV or JSON (default: `<stem>_enriched.csv`)
+- `--mode {missing,upgrade,all}`: `missing` (only rows without an email), `upgrade` (default: rows lacking a `high` confidence email or missing phone/socials), `all` (re-crawl every website)
+- `--max-pages N` (default `12`, max `30`): subpages to crawl per website
+- `--workers N` (default `12`): concurrent sites
+- `--no-emails`, `--no-phones`, `--no-socials`, `--no-addresses`, `--no-sitemap`, `--no-pdfs`: toggle individual extractors
+- `--verify-emails`: DNS MX check via `dns.google` (drops dead domains, adds `email_host`)
+- `--allow-expired-ssl`: retry read-only fetches on websites with expired/incomplete SSL certificates (still respects antivirus/403 blocks)
+- `--browser-sites`: Playwright fallback for JS-only websites
+- `--has-email`, `--min-confidence {any,medium,high}`: filter output rows by email presence and `email_confidence`
+- `--checkpoint-every N` (default `100`): auto-save progress (and save on `Ctrl+C`), `--limit N` (test on first N rows)
+
+**`scripts/send_outreach.py` flags:** `--csv`, `--to`, `--template` (required), `--subject` (supports `{{title}}`, `{{city}}`), `--min-confidence {any,medium,high}`, `--sender-email` (`SMTP_EMAIL`), `--sender-name` (`SMTP_SENDER_NAME`), `--smtp-host` (`SMTP_HOST`), `--smtp-port` (`SMTP_PORT`, default `465` SSL / `587` STARTTLS), `--limit` (default `25`), `--min-delay` (default `30`), `--max-delay` (default `60`), `--log` (default `outreach_sent.json`), `--dry-run`. Password is read from `SMTP_PASSWORD` or prompted interactively.
+
 ## License
 
 Built by [Mahan](https://github.com/Mahanaicoach). Dual licensed: [AGPL-3.0](LICENSE), free to use,
