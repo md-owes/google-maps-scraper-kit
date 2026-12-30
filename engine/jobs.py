@@ -887,13 +887,22 @@ class Worker(threading.Thread):
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}")
 # Image names, placeholders, vendor and platform domains, no-reply inboxes and tracking tokens: the same
 # lists and rule as scripts/scrape.py (a test checks), so the web UI's leads file is as clean as the script's.
-JUNK_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".css", ".js")
+JUNK_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".css", ".js",
+               ".coma", ".comm", ".con", ".cmo", ".woff", ".woff2", ".ttf", ".eot", ".map",
+               ".json", ".xml", ".pdf", ".ico", ".mp4", ".mp3", ".zip")
 JUNK_DOMAIN = ("example", "sentry", "wixpress", "wix.com", "godaddy", "squarespace", "wordpress",
                "domain.com", "email.com", "yourdomain", "mysite.com", "schema.org", "w3.org", "sentry.io",
                "linktr.ee", "linkin.bio", "beacons.ai", "officite",
-               "gov", "mil", "hubspot", "mailchimp", "constantcontact", "sendgrid", "yext", "birdeye", "podium", "zocdoc")
+               "gov", "mil", "hubspot", "mailchimp", "constantcontact", "sendgrid", "yext", "birdeye", "podium", "zocdoc",
+               "company.com", "yourgroovydomain.com", "framer.com", "latofonts.com",
+               "mytemp.website", "test.com", "testing.com", "placeholder.com",
+               "yoursite.com", "mywebsite.com", "google.com", "facebook.com",
+               "instagram.com", "youtube.com", "twitter.com", "linkedin.com", "tiktok.com",
+               "gmali.com", "gamil.com", "gmal.com", "gnail.com", "gmaill.com",
+               "yaho.com", "yahooo.com", "outlok.com", "hotmial.com")
 JUNK_LOCAL = {"name", "email", "user", "you", "someone", "example", "username",
               "youremail", "yourname", "firstname", "lastname", "sample",
+              "infoname", "yourmail", "myemail", "emailid", "mailid", "sampleemail", "testemail", "dummy", "placeholder",
               "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster",
               "abuse", "phishing", "spoof", "spam", "fraud", "dmca", "hostmaster"}
 TOKEN = re.compile(r"[0-9a-f]{16,}")
@@ -901,15 +910,71 @@ TOKEN = re.compile(r"[0-9a-f]{16,}")
 # (Google lists chase.com for a plumber named "Chase LLC"): the same rule as scripts/scrape.py's
 # owns_site (a test checks).
 CATEGORY_STOP = {"store", "shop", "service", "services", "company", "center", "centre", "agency",
-                 "office", "business", "and", "the", "for", "with"}
+                 "office", "business", "and", "the", "for", "with",
+                 "high", "public", "private", "international", "global", "national", "local",
+                 "general", "special", "online", "best", "modern", "central", "state", "city",
+                 "town", "govt", "government", "primary", "secondary", "senior", "junior"}
 TAG_RE = re.compile(r"<(script|style)\b[^>]{0,1000}>.{0,200000}?</\1>|<[^>]{0,2000}>", re.I | re.S)
+HTML_NOISE_RE = re.compile(
+    r"<(script|style)\b[^>]{0,1000}>.{0,200000}?</\1>|<!--.{0,200000}?-->",
+    re.I | re.S,
+)
+CREDIT_SNIPPET_RE = re.compile(
+    r"(?:designed|developed|powered|website|built|created|maintained|crafted|site|web\s+design)\s+"
+    r"(?:and\s+(?:developed|maintained|managed)\s+)?by\b.{0,240}?(?:</(?:p|div|span|li|footer|small|td|section)>|$)",
+    re.I | re.S,
+)
+PARKED_RE = re.compile(
+    r"domain is for sale|buy this domain|this domain (?:has )?expired|sedoparking|"
+    r"hugedomains\.com|afternic\.com|dan\.com/buy-domain|account suspended|"
+    r"parked free, courtesy of|this web page is parked",
+    re.I,
+)
+ASSET_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2")
+
+
+MAX_HTML_BYTES = 2_500_000
+
+
+def _strip_noise_linear(page):
+    if not page:
+        return ""
+    src = page[:MAX_HTML_BYTES]
+    low = src.lower()
+    out, i, n = [], 0, len(src)
+    while i < n:
+        p_s = low.find("<script", i)
+        p_t = low.find("<style", i)
+        p_c = low.find("<!--", i)
+        cands = [(p, k) for p, k in ((p_s, "script"), (p_t, "style"), (p_c, "comment")) if p != -1]
+        if not cands:
+            out.append(src[i:])
+            break
+        pos, kind = min(cands)
+        out.append(src[i:pos])
+        if kind == "comment":
+            end = low.find("-->", pos + 4)
+            i = (end + 3) if end != -1 else n
+        else:
+            nxt = low[pos + 1 + len(kind):pos + 2 + len(kind)]
+            if nxt and nxt not in (" ", "\t", "\r", "\n", ">", "/"):
+                out.append(src[pos:pos + 1])
+                i = pos + 1
+                continue
+            close_tag = f"</{kind}>"
+            end = low.find(close_tag, pos + 1 + len(kind))
+            i = (end + len(close_tag)) if end != -1 else n
+        out.append(" ")
+    return "".join(out)
 
 
 def owns_site(page, row):
     """False only when the homepage plainly belongs to someone else; True when unsure (no page, under
     200 characters of text, or a row with neither a phone nor a category)."""
-    page = (page or "")[:400_000]
-    text = " ".join(html.unescape(TAG_RE.sub(" ", page)).split()).lower()
+    stripped = _strip_noise_linear(page)
+    text = " ".join(html.unescape(TAG_RE.sub(" ", stripped)).split()).lower()
+    if PARKED_RE.search(text):
+        return False
     if len(text) < 200:
         return True
     digits = re.sub(r"\D", "", row.get("phone") or "")
@@ -917,7 +982,17 @@ def owns_site(page, row):
              if w not in CATEGORY_STOP}
     if len(digits) < 7 and not stems:
         return True
-    return (len(digits) >= 7 and digits[-7:] in re.sub(r"\D", "", page)) or any(s in text for s in stems)
+    if len(digits) >= 7 and digits[-7:] in re.sub(r"\D", "", stripped):
+        return True
+    if any(re.search(rf"\b{re.escape(s)}", text) for s in stems):
+        return True
+    title = (row.get("title") or "").lower()
+    host = site_host(row.get("website") or "")
+    if title and host:
+        brand_words = [w for w in re.findall(r"[a-z]{3,}", title) if w not in CATEGORY_STOP]
+        if any(w in host and re.search(rf"\b{re.escape(w)}", text) for w in brand_words):
+            return True
+    return False
 
 
 def junk_domain(dom, junk=JUNK_DOMAIN):
@@ -928,8 +1003,12 @@ def junk_domain(dom, junk=JUNK_DOMAIN):
 
 
 def real_email(e):
-    """False for an image name, a placeholder, a vendor's or a no-reply address or a tracking token."""
+    """False for an image name, a placeholder, a vendor's or a no-reply address, malformed local part or a tracking token."""
     local, _, dom = e.rpartition("@")
+    if not local or local[0] in ".+-" or local[-1] in ".+-" or ".." in local:
+        return False
+    if dom.startswith(".") or dom.endswith(".") or ".." in dom:
+        return False
     return (bool(EMAIL_RE.fullmatch(e)) and not e.endswith(JUNK_SUFFIX) and local not in JUNK_LOCAL
             and not TOKEN.fullmatch(local) and not junk_domain(dom))
 UA = "Mozilla/5.0 (compatible; google-maps-scraper-kit; +https://github.com/Mahanaicoach/google-maps-scraper-kit)"
@@ -948,9 +1027,11 @@ SKIP_HANDLE = {"", "home", "pages", "people", "help", "about", "policies", "poli
                "marketplace", "gaming", "photo", "hashtag", "search", "share", "i"}
 # Website builders and booking or delivery platforms link their own profiles from the sites they host:
 # those are not the business's. Kept the same in engine/jobs.py and scripts/scrape.py (a test checks).
-SKIP_HANDLE |= {"squarespace", "wix", "wixsite", "shopify", "wordpress", "wordpressdotcom", "godaddy", "weebly",
-                "webflow", "hubspot", "mailchimp", "yelp", "tripadvisor", "opentable", "doordash", "ubereats", "grubhub",
-                "toasttab", "squareup"}
+SKIP_HANDLE |= {"squarespace", "wix", "wixsite", "shopify", "wordpress", "wordpressdotcom", "wordpresscom",
+                "godaddy", "weebly", "webflow", "hubspot", "mailchimp", "yelp", "tripadvisor", "opentable",
+                "doordash", "ubereats", "grubhub", "toasttab", "squareup",
+                "facebook", "instagram", "youtube", "linkedin", "twitter", "tiktok",
+                "invites", "embed.js", "https", "http", "framer", "canva", "strikingly", "blogspot", "google"}
 DOH = "https://dns.google/resolve?"  # Google's public DNS over HTTPS: no key, no account
 
 
@@ -1127,12 +1208,13 @@ def site_host(url):
 
 
 def find_socials(text):
-    """The first profile link per network on a page, share and login links skipped."""
+    """The first profile link per network on a page, share, login, script and agency links skipped."""
     out = dict.fromkeys(SOCIALS, "")
+    cleaned = CREDIT_SNIPPET_RE.sub(" ", HTML_NOISE_RE.sub(" ", (text or "")[:400_000]))
     for net, rx in SOCIAL_RE.items():
-        for m in rx.finditer(text or ""):
+        for m in rx.finditer(cleaned):
             h = m.group(1).lower()
-            if h in SKIP_HANDLE or (net == "facebook" and (h.isdigit() or len(h) < 3)):
+            if h in SKIP_HANDLE or h.endswith(ASSET_EXT) or (net == "facebook" and (h.isdigit() or len(h) < 3)):
                 continue
             out[net] = m.group(0).rstrip("\"'/").replace("\\", "")
             break
@@ -1170,9 +1252,11 @@ def mx_host(domain):
 
 
 def find_emails(text, site=""):
-    """Up to 3 addresses from page text, placeholders and image names dropped, the site's own first."""
+    """Up to 3 addresses from page text (scripts/styles/comments/agency credits stripped),
+    placeholders and image names dropped, the site's own first."""
+    cleaned = CREDIT_SNIPPET_RE.sub(" ", HTML_NOISE_RE.sub(" ", (text or "")[:400_000]))
     found = []
-    for e in EMAIL_RE.findall(html.unescape(text or "")):
+    for e in EMAIL_RE.findall(html.unescape(cleaned)):
         e = urllib.parse.unquote(e).lower()
         if not real_email(e) or e in found:
             continue  # "a%0Ab@x.com" unquotes to a newline: not an address

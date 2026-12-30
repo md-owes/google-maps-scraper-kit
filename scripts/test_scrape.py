@@ -1609,5 +1609,199 @@ class LeadsTool(unittest.TestCase):
             self.assertIn(".csv or .json", str(e.exception.code))
 
 
+class ExtractPhone(unittest.TestCase):
+    def test_tel_link(self):
+        html = '<a href="tel:+19876543210">Call us</a>'
+        phone, whatsapp = scrape.extract_phone(html)
+        self.assertEqual(phone, "+19876543210")
+        self.assertEqual(whatsapp, "")
+
+    def test_whatsapp_wa_me(self):
+        html = '<a href="https://wa.me/919876543210">WhatsApp</a>'
+        phone, whatsapp = scrape.extract_phone(html)
+        self.assertEqual(phone, "")
+        self.assertEqual(whatsapp, "+919876543210")
+
+    def test_whatsapp_api_link(self):
+        html = '<a href="https://api.whatsapp.com/send?phone=14155552671">WA</a>'
+        phone, whatsapp = scrape.extract_phone(html)
+        self.assertEqual(phone, "")
+        self.assertEqual(whatsapp, "+14155552671")
+
+    def test_whatsapp_preferred_over_tel(self):
+        """When both wa.me and tel: appear, whatsapp link is returned first."""
+        html = ('<a href="tel:+11234567890">Call</a>'
+                '<a href="https://wa.me/919876543210">WA</a>')
+        phone, whatsapp = scrape.extract_phone(html)
+        self.assertEqual(phone, "")
+        self.assertEqual(whatsapp, "+919876543210")
+
+    def test_no_links(self):
+        phone, whatsapp = scrape.extract_phone("")
+        self.assertEqual(phone, "")
+        self.assertEqual(whatsapp, "")
+
+
+class LoadSeenIds(unittest.TestCase):
+    def test_reads_place_id_column(self):
+        content = "place_id,title,address\nPID123,Biz A,123 Main St\nPID456,Biz B,456 Oak Ave\n"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False,
+                                        encoding="utf-8-sig", newline="") as f:
+            f.write(content)
+            path = f.name
+        try:
+            seen = scrape.load_seen_ids(path)
+            self.assertIn("place_id:PID123", seen)
+            self.assertIn("place_id:PID456", seen)
+        finally:
+            os.unlink(path)
+
+    def test_falls_back_to_title_address(self):
+        """Lead-format CSV (no place_id) should fall back to title+address key."""
+        content = "title,phone,emails\nBiz A,+1,a@a.com\n"
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False,
+                                        encoding="utf-8-sig", newline="") as f:
+            f.write(content)
+            path = f.name
+        try:
+            seen = scrape.load_seen_ids(path)
+            self.assertIn("ta:Biz A|", seen)
+        finally:
+            os.unlink(path)
+
+    def test_missing_file_returns_empty(self):
+        seen = scrape.load_seen_ids("/nonexistent/path/file.csv")
+        self.assertEqual(seen, set())
+
+
+class ContactAccuracy(unittest.TestCase):
+    def test_strips_scripts_styles_comments_and_agency_credits(self):
+        html = (
+            "<style>/* Lato font: fontauthor@gmail.com, team@latofonts.com */</style>"
+            "<script>var re = /.+@gmail.coma/; var ig = 'https://www.instagram.com/embed.js';</script>"
+            "<!-- template author: dev@agency.test -->"
+            '<script type="application/ld+json">{"@type":"LocalBusiness","email":"sales@greenhills.test"}</script>'
+            '<p>Contact: <a href="mailto:info@greenhills.test">Email</a></p>'
+            '<p>Designed by <a href="mailto:dev@webstudio.test">WebStudio</a> '
+            '<a href="https://instagram.com/webstudio_official">IG</a> '
+            '<a href="tel:+15129998888">Call dev</a></p>'
+            '<a href="tel:+15125551234">Business Phone</a>'
+            '<a href="https://instagram.com/greenhills_bakery">Business IG</a>'
+        )
+        self.assertEqual(scrape.extract_emails(html, "https://greenhills.test"),
+                         ["info@greenhills.test", "sales@greenhills.test"])
+        self.assertEqual(scrape._find_socials(html)["instagram"],
+                         "https://instagram.com/greenhills_bakery")
+        self.assertEqual(scrape.extract_phone(html), ("+15125551234", ""))
+
+    def test_rejects_malformed_typo_and_junk_emails_and_socials(self):
+        for bad in (".+@gmail.coma", "+abc@gmail.com", "a..b@acme.test", "info@company.com",
+                    "jane@framer.com", "press@google.com", "user@gmali.com", "contact@sx3.mytemp.website"):
+            self.assertFalse(scrape.is_real_email(bad), bad)
+        junk_socials = (
+            '<a href="https://www.instagram.com/embed.js">1</a>'
+            '<a href="https://www.instagram.com/invites">2</a>'
+            '<a href="https://www.facebook.com/facebook">3</a>'
+            '<a href="https://www.facebook.com/WordPresscom">4</a>'
+            '<a href="https://www.facebook.com/https">5</a>'
+        )
+        self.assertEqual(scrape._find_socials(junk_socials), dict.fromkeys(scrape.SOCIAL_FIELDS, ""))
+
+    def test_rejects_placeholder_phone_numbers(self):
+        self.assertEqual(scrape.extract_phone('<a href="tel:0000000000">x</a><a href="tel:1234567890">y</a>'), ("", ""))
+
+    def test_uncrawlable_directories_and_shared_host_scoping(self):
+        for u in ("https://www.google.com/search?q=plumber", "http://www.google.co.uk/maps/@51.5,-0.1",
+                  "https://www.yellowpages.com/austin-tx/coffee", "https://www.tripadvisor.com/Restaurant",
+                  "https://wa.me/15125551234", "https://linktr.ee/mycafe"):
+            self.assertTrue(scrape.is_uncrawlable_site(u), u)
+        self.assertFalse(scrape.is_uncrawlable_site("https://sites.google.com/view/mycafe"))
+        self.assertTrue(scrape.is_shared_host("https://sites.google.com/view/mycafe"))
+        # Shared host never jumps to root https://sites.google.com/contact
+        gs_html = '<a href="/contact">Root</a><a href="/view/mycafe/contact">Sub</a>'
+        self.assertEqual(scrape.contact_links(gs_html, "https://sites.google.com/view/mycafe"),
+                         ["https://sites.google.com/view/mycafe/contact"])
+        self.assertEqual(scrape.contact_links("", "https://sites.google.com/view/mycafe"), [])
+
+    def test_branch_subpage_does_not_crawl_parent_once_email_found(self):
+        rows = [{"title": "BrightBite Bakery - Westside",
+                 "website": "https://www.brightbitechain.test/locations/westside",
+                 "emails": ""}]
+        home = '<p>Email: bb.westside@gmail.com</p><a href="/contact-us">Corporate Contact</a>'
+        with mock.patch.object(scrape, "_fetch_cached", return_value=home), \
+             mock.patch.object(scrape, "_fetch_html") as extra, redirect_stdout(io.StringIO()):
+            scrape.enrich_emails(rows, deep=True)
+        extra.assert_not_called()
+        self.assertEqual(rows[0]["emails"], "bb.westside@gmail.com")
+
+    def test_filter_emails_for_row_drops_wrong_business_and_ranks_branch(self):
+        # Copied template domain dropped when own-domain exists
+        r1 = {"title": "Maplecrest Dental Clinic", "website": "http://www.maplecrestdental.test/"}
+        self.assertEqual(
+            scrape.filter_emails_for_row(["appointments@maplecrestdental.test", "contact@otherdental.test"], r1),
+            ["appointments@maplecrestdental.test"],
+        )
+        # Copied template trade domain dropped even when it's the only email
+        r2 = {"title": "Oakridge Plumbing Services", "website": "http://oakridgeplumbing.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["enquiry@otherplumbing.test"], r2), [])
+        # Vendor / agency domains and unrelated agency gmails dropped
+        r3 = {"title": "Riverdale Bistro", "website": "http://riverdalebistro.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["support@apprewards.test", "hr@supertech.test"], r3), [])
+        r4 = {"title": "Summit Coffee Roasters", "website": "https://summitcoffee.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["digitalbuilders@gmail.com"], r4), [])
+        # Legitimate brand-matching digital gmail is kept
+        r5 = {"title": "Meadowbrook Florist", "website": "http://meadowbrook.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["meadowbrookdigital@gmail.com"], r5),
+                         ["meadowbrookdigital@gmail.com"])
+        # Unrelated personal gmail dropped when own-domain exists; brand-matching gmail kept
+        r6 = {"title": "SparkFit Gym", "website": "https://sparkfit.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["info@sparkfit.test", "randomdev459@gmail.com"], r6),
+                         ["info@sparkfit.test"])
+        r7 = {"title": "Cedarwood Hotel", "website": "https://cedarwoodhotel.test/"}
+        self.assertEqual(scrape.filter_emails_for_row(["bookings@cedarwoodhotel.test", "cedarwood.desk@gmail.com"], r7),
+                         ["bookings@cedarwoodhotel.test", "cedarwood.desk@gmail.com"])
+        # Branch locality ranked ahead of generic corporate email; info ranked ahead of careers
+        r8 = {"title": "Horizon Fitness in Lakewood", "website": "https://www.horizonfit.test/clubs/lakewood"}
+        self.assertEqual(scrape.filter_emails_for_row(["careers@hfgrp.test", "info@hfgrp.test", "hf-lakewood.support@hfgrp.test"], r8),
+                         ["hf-lakewood.support@hfgrp.test", "info@hfgrp.test", "careers@hfgrp.test"])
+
+    def test_scrub_cross_row_emails_and_socials(self):
+        rows = [
+            {"title": "Pinecrest Bakery", "website": "https://pinecrestbakery.test/",
+             "emails": "webstartup99@gmail.com", "instagram": "https://instagram.com/agency_xyz"},
+            {"title": "Silverlake Auto Repair", "website": "https://silverlakeauto.test/",
+             "emails": "webstartup99@gmail.com", "instagram": "https://instagram.com/agency_xyz"},
+            {"title": "Metro Dental North", "website": "https://metrodentalnorth.test/",
+             "emails": "enquiry@metrodentalnorth.test", "instagram": ""},
+            {"title": "Unrelated Salon", "website": "https://unrelatedsalon.test/",
+             "emails": "enquiry@metrodentalnorth.test", "instagram": ""},
+            # Cross-branch free-mail bleed on 3 distinct branch URLs
+            {"title": "BrightBite Bakery - Branch A", "website": "https://brightbitechain.test/city/a",
+             "emails": "bb.a@gmail.com, leakedfranchisee@gmail.com", "instagram": ""},
+            {"title": "BrightBite Bakery - Branch B", "website": "https://brightbitechain.test/city/b",
+             "emails": "bb.b@gmail.com, leakedfranchisee@gmail.com", "instagram": ""},
+            {"title": "BrightBite Bakery - Branch C", "website": "https://brightbitechain.test/city/c",
+             "emails": "leakedfranchisee@gmail.com", "instagram": ""},
+        ]
+        scrape.scrub_cross_row_emails(rows)
+        scrape.scrub_cross_row_socials(rows)
+        self.assertEqual(rows[0]["emails"], "")
+        self.assertEqual(rows[1]["emails"], "")
+        self.assertEqual(rows[0]["instagram"], "")
+        self.assertEqual(rows[1]["instagram"], "")
+        self.assertEqual(rows[2]["emails"], "enquiry@metrodentalnorth.test")  # kept on real owner
+        self.assertEqual(rows[3]["emails"], "")  # dropped from copycat
+        self.assertEqual(rows[4]["emails"], "bb.a@gmail.com")
+        self.assertEqual(rows[5]["emails"], "bb.b@gmail.com")
+        self.assertEqual(rows[6]["emails"], "")
+
+    def test_owns_site_rejects_parked_and_generic_category_false_positives(self):
+        parked = "<html><body>This domain is for sale! Contact broker@sedoparking.com to buy this domain.</body></html>"
+        row = {"title": "ABC Plumbing", "category": "General plumbing", "phone": "5125551234"}
+        self.assertFalse(scrape.owns_site(parked, row))
+        unrelated = "<p>" + "We highlight premium internet marketing solutions for your business. " * 6 + "</p>"
+        self.assertFalse(scrape.owns_site(unrelated, {"title": "XYZ International Bakery", "category": "International bakery", "phone": ""}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

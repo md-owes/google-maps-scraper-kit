@@ -26,7 +26,7 @@ Notes:
 - Geocoding uses OpenStreetMap Nominatim (free, no key). It allows ~1 request/sec and requires a
   descriptive User-Agent (set below). Do not loop it aggressively.
 """
-import argparse, csv, functools, io, ipaddress, json, math, os, re, socket, sys, threading, time
+import argparse, csv, functools, gzip, io, ipaddress, json, math, os, re, socket, ssl, sys, threading, time, zlib
 import html as _html, http.client, urllib.request, urllib.parse, urllib.error
 
 csv.field_size_limit(2 ** 31 - 1)  # a long cell (a description) can pass csv's 128 KB default
@@ -204,6 +204,21 @@ def _keys(r, weak=False):
         if weak:
             ks += [f"t{c[0]}:{t}|{r[c]}" for c in ("phone", "website") if r.get(c)]
     return ks
+
+
+def load_seen_ids(path):
+    """Read dedup keys from an existing CSV for cross-run deduplication.
+    Works with both lead-format CSVs (title+address fallback) and raw CSVs (place_id)."""
+    seen = set()
+    try:
+        with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
+            for row in csv.DictReader(f):
+                key = next((f"{k}:{row[k]}" for k in ("place_id", "cid", "link") if row.get(k)),
+                           f"ta:{row.get('title', '')}|{row.get('address', '')}")
+                seen.add(key)
+    except (OSError, KeyError):
+        pass
+    return seen
 
 
 def dedupe(rows, exclude=()):
@@ -467,9 +482,11 @@ _SKIP_HANDLE = {"", "home", "pages", "people", "help", "about", "policies", "pol
                 "groups", "marketplace", "gaming", "photo", "hashtag", "search", "share", "i"}
 # Website builders and booking or delivery platforms link their own profiles from the sites they host:
 # those are not the business's. Kept the same in engine/jobs.py and scripts/scrape.py (a test checks).
-_SKIP_HANDLE |= {"squarespace", "wix", "wixsite", "shopify", "wordpress", "wordpressdotcom", "godaddy", "weebly",
-                 "webflow", "hubspot", "mailchimp", "yelp", "tripadvisor", "opentable", "doordash", "ubereats", "grubhub",
-                 "toasttab", "squareup"}
+_SKIP_HANDLE |= {"squarespace", "wix", "wixsite", "shopify", "wordpress", "wordpressdotcom", "wordpresscom",
+                 "godaddy", "weebly", "webflow", "hubspot", "mailchimp", "yelp", "tripadvisor", "opentable",
+                 "doordash", "ubereats", "grubhub", "toasttab", "squareup",
+                 "facebook", "instagram", "youtube", "linkedin", "twitter", "tiktok",
+                 "invites", "embed.js", "https", "http", "framer", "canva", "strikingly", "blogspot", "google"}
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
@@ -617,29 +634,115 @@ def env_proxied():
 
 _PROXIED = env_proxied()
 _OPENER = urllib.request.build_opener(_PublicRedirectsOnly, _PublicHTTPHandler, _PublicHTTPSHandler)
+_UNVERIFIED_SSL = ssl._create_unverified_context()
+_UNVERIFIED_SSL.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0) | getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+_OPENER_INSECURE = urllib.request.build_opener(
+    _PublicRedirectsOnly, _PublicHTTPHandler, _PublicHTTPSHandler(context=_UNVERIFIED_SSL)
+)
+_ALLOW_EXPIRED_SSL = False  # Opt-in via enrich.py --allow-expired-ssl for websites with expired certs
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+# Hosts blocked by local antivirus/firewall (e.g. HTTP 403) or failing TLS verification:
+# never downgrade https -> http or hammer www. variants on these hosts.
+_BLOCKED_HOSTS = set()
 
-def _fetch_html(url, timeout=10):
+_MAX_HTML_BYTES = 2_500_000  # Modern Wix/Elementor/Next.js business pages are often 700 KB–1.7 MB
+_META_REFRESH_RE = re.compile(
+    r'<meta\b[^>]{0,200}http-equiv\s*=\s*["\']?refresh["\']?[^>]{0,300}content\s*=\s*["\'][^"\']*url\s*=\s*([^"\';\s>]+)',
+    re.I,
+)
+
+def _decode_response_body(raw_bytes, encoding_hdr=""):
+    enc = (encoding_hdr or "").lower()
+    if "gzip" in enc or raw_bytes[:2] == b"\x1f\x8b":
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+    elif "deflate" in enc:
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except Exception:
+            try:
+                raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+    return raw_bytes[:_MAX_HTML_BYTES].decode("utf-8", "replace")
+
+def _open_html(opener, url, headers, timeout):
+    r = urllib.request.Request(_ascii_url(url), headers=headers)
+    with _fetch_window(), opener.open(r, timeout=timeout) as resp:
+        raw = _read_capped(resp, _MAX_HTML_BYTES, 2 * timeout)
+        return _decode_response_body(raw, resp.headers.get("Content-Encoding", ""))
+
+def _is_cert_verify_error(err):
+    reason = getattr(err, "reason", err)
+    return (
+        isinstance(err, ssl.SSLCertVerificationError)
+        or isinstance(reason, ssl.SSLCertVerificationError)
+        or "CERTIFICATE_VERIFY_FAILED" in str(reason).upper()
+    )
+
+def _fetch_html(url, timeout=10, _depth=0):
     if not url:
         return ""
     if not url.startswith(("http://", "https://")):
         url = "http://" + url
     try:
+        host = _host(url)
+        if not host or host in _BLOCKED_HOSTS:
+            return ""
         if not _is_public_host(urllib.parse.urlparse(url).hostname or ""):
             return ""
-        r = urllib.request.Request(_ascii_url(url), headers={
-            "User-Agent": "Mozilla/5.0 (compatible; " + UA + ")", "Accept": "text/html"})
-        with _fetch_window(), _OPENER.open(r, timeout=timeout) as resp:
-            return _read_capped(resp, 400_000, 2 * timeout).decode("utf-8", "replace")
+        browser_headers = {
+            "User-Agent": _BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+        }
+        try:
+            html_doc = _open_html(_OPENER, url, browser_headers, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code == 403 or "blocked" in str(e.reason).lower():
+                _BLOCKED_HOSTS.add(host)
+            return ""
+        except (ssl.SSLError, urllib.error.URLError) as e:
+            reason = getattr(e, "reason", e)
+            if _ALLOW_EXPIRED_SSL and _is_cert_verify_error(e):
+                try:
+                    html_doc = _open_html(_OPENER_INSECURE, url, browser_headers, timeout)
+                except urllib.error.HTTPError as he:
+                    if he.code == 403 or "blocked" in str(he.reason).lower():
+                        _BLOCKED_HOSTS.add(host)
+                    return ""
+                except Exception:
+                    return ""
+            else:
+                if isinstance(e, ssl.SSLError) or isinstance(reason, ssl.SSLError) or "SSL" in str(reason).upper() or "CERTIFICATE" in str(reason).upper():
+                    _BLOCKED_HOSTS.add(host)
+                return ""
+        # Follow a single <meta http-equiv="refresh" content="0;url=..."> redirect on tiny stub pages
+        if _depth == 0 and html_doc and len(html_doc) < 2500:
+            m = _META_REFRESH_RE.search(html_doc)
+            if m:
+                nxt = urllib.parse.urljoin(url, m.group(1).strip().strip("'\""))
+                if nxt != url and nxt.startswith(("http://", "https://")):
+                    redirected = _fetch_html(nxt, timeout=timeout, _depth=1)
+                    if redirected:
+                        return redirected
+        return html_doc
     except Exception:
         return ""
 
-@functools.lru_cache(maxsize=256)  # ponytail: homepages only (up to 400 KB each); evicted pages just refetch
+@functools.lru_cache(maxsize=256)  # ponytail: homepages only; evicted pages just refetch
 def _fetch_cached(url):
     """Homepage fetch shared by the email crawl, --socials and --tech (one fetch per site). A site that
-    fails as listed is retried on the other scheme and with www. toggled: many apex domains have no A
-    record and many hosts answer on https only. Every retry goes through _fetch_html, so its guards apply."""
+    fails as listed is retried on the other scheme and with www. toggled (unless the host was blocked
+    by antivirus/firewall or failed TLS verification, in which case we never downgrade or retry)."""
     html = _fetch_html(url, timeout=8)
-    if html:
+    if html or _host(url or "") in _BLOCKED_HOSTS:
         return html
     try:
         p = urllib.parse.urlsplit(url if "://" in url else "http://" + url)
@@ -652,6 +755,8 @@ def _fetch_cached(url):
     other = host[4:] if host.startswith("www.") else "www." + host
     scheme2 = "https" if p.scheme == "http" else "http"
     for variant in (f"{scheme2}://{host}{port}{tail}", f"{p.scheme}://{other}{port}{tail}", f"{scheme2}://{other}{port}{tail}"):
+        if _host(variant) in _BLOCKED_HOSTS:
+            return ""
         html = _fetch_html(variant, timeout=8)
         if html:
             return html
@@ -688,18 +793,110 @@ def _set_fetch_status(r, status):
 _SOCIAL_HOSTS = ("facebook.com", "fb.com", "fb.me", "instagram.com", "instagr.am", "linkedin.com", "lnkd.in",
                  "x.com", "twitter.com", "tiktok.com", "youtube.com", "yelp.com")
 
+# Search engines, directories, aggregators, messaging links, link-in-bio pages and URL shorteners:
+# these are third-party platforms, never the business's own website, so crawling them leaks platform
+# emails (e.g. press@google.com) or other listings' contacts.
+_DIRECTORY_HOSTS = (
+    "google.com", "google.co.uk", "google.co.in", "goo.gl", "maps.app.goo.gl", "bing.com",
+    "yellowpages.com", "tripadvisor.com", "zomato.com", "wikipedia.org", "glassdoor.com",
+    "justdial.com", "wa.me", "whatsapp.com", "t.me",
+    "linktr.ee", "linkin.bio", "beacons.ai", "bit.ly", "tinyurl.com", "rb.gy",
+)
+
+# Shared website-builder hosts where multiple unrelated businesses live under different subpaths or
+# subdomains: never treat the platform domain as own-domain, and never jump to root /contact.
+_SHARED_HOSTS = (
+    "sites.google.com", "wixsite.com", "wordpress.com", "mystrikingly.com", "weebly.com",
+    "blogspot.com", "blogspot.in", "carrd.co", "framer.website", "github.io",
+    "netlify.app", "vercel.app", "business.site",
+)
+
 def is_social(url):
     """True when the "website" is a social or review profile, not the business's own site: nothing
     to crawl for emails or pixels, and no emails to MX-check at facebook.com."""
     h = _host(url or "")
     return any(h == s or h.endswith("." + s) for s in _SOCIAL_HOSTS)
 
+def is_shared_host(url):
+    """True when the URL is hosted on a multi-tenant builder platform (Google Sites, Wix, etc.)."""
+    h = _host(url or "")
+    return any(h == s or h.endswith("." + s) for s in _SHARED_HOSTS)
+
+def is_uncrawlable_site(url):
+    """True for social profiles, search engines, directories, link-in-bio pages and shorteners."""
+    if is_social(url):
+        return True
+    h = _host(url or "")
+    if not h or is_shared_host(url):
+        return False
+    return any(h == d or h.endswith("." + d) for d in _DIRECTORY_HOSTS)
+
+# Strips <script>, <style> and HTML comments so CSS font-license emails (team@latofonts.com),
+# JS regex literals (.+@gmail.coma) and script embeds (instagram.com/embed.js) are never extracted.
+_HTML_NOISE_RE = re.compile(
+    r"<(script|style)\b[^>]{0,1000}>.{0,200000}?</\1>|<!--.{0,200000}?-->",
+    re.I | re.S,
+)
+_JSONLD_BLOCK_RE = re.compile(
+    r"<script\b[^>]{0,300}type=[\"']application/ld\+json[\"'][^>]{0,300}>(.{0,200000}?)</script>",
+    re.I | re.S,
+)
+_JSONLD_EMAIL_RE = re.compile(r'"email"\s*:\s*"(?:mailto:)?([^"\\\s]{3,120})"', re.I)
+# Agency/developer footer credit snippets ("Designed by ...", "Powered by ...", "Website by ...")
+_CREDIT_SNIPPET_RE = re.compile(
+    r"(?:designed|developed|powered|website|built|created|maintained|crafted|site|web\s+design)\s+"
+    r"(?:and\s+(?:developed|maintained|managed)\s+)?by\b.{0,240}?(?:</(?:p|div|span|li|footer|small|td|section)>|$)",
+    re.I | re.S,
+)
+_ASSET_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2")
+
+def _strip_html_noise_linear(html):
+    """Linear-time O(N) removal of <script>, <style> and HTML comments — handles 500 KB+ Wix/Next.js
+    inline script blobs cleanly without regex length caps or catastrophic backtracking."""
+    if not html:
+        return ""
+    src = html[:_MAX_HTML_BYTES]
+    low = src.lower()
+    out, i, n = [], 0, len(src)
+    while i < n:
+        p_s = low.find("<script", i)
+        p_t = low.find("<style", i)
+        p_c = low.find("<!--", i)
+        cands = [(p, k) for p, k in ((p_s, "script"), (p_t, "style"), (p_c, "comment")) if p != -1]
+        if not cands:
+            out.append(src[i:])
+            break
+        pos, kind = min(cands)
+        out.append(src[i:pos])
+        if kind == "comment":
+            end = low.find("-->", pos + 4)
+            i = (end + 3) if end != -1 else n
+        else:
+            nxt = low[pos + 1 + len(kind):pos + 2 + len(kind)]
+            if nxt and nxt not in (" ", "\t", "\r", "\n", ">", "/"):
+                out.append(src[pos:pos + 1])
+                i = pos + 1
+                continue
+            close_tag = f"</{kind}>"
+            end = low.find(close_tag, pos + 1 + len(kind))
+            i = (end + len(close_tag)) if end != -1 else n
+        out.append(" ")
+    return "".join(out)
+
+def _clean_html_for_extraction(html):
+    """Remove script/style blocks, HTML comments and agency credit snippets before contact extraction."""
+    if not html:
+        return ""
+    cleaned = _strip_html_noise_linear(html)
+    return _CREDIT_SNIPPET_RE.sub(" ", cleaned)
+
 def _find_socials(html):
     out = {k: "" for k in SOCIAL_FIELDS}
+    cleaned = _clean_html_for_extraction(html)
     for plat, rx in SOCIAL_RE.items():
-        for m in rx.finditer(html or ""):
+        for m in rx.finditer(cleaned):
             h = m.group(1).lower()
-            if h in _SKIP_HANDLE:
+            if h in _SKIP_HANDLE or h.endswith(_ASSET_EXT):
                 continue
             if plat == "facebook" and (h.isdigit() or len(h) < 3):  # skip junk like /2008
                 continue
@@ -712,8 +909,17 @@ def _find_socials(html):
 # is not taken as the business's own, so its emails, social links and tech are not the business's
 # either. engine/jobs.py has the same rule (a test checks).
 _CATEGORY_STOP = {"store", "shop", "service", "services", "company", "center", "centre", "agency",
-                  "office", "business", "and", "the", "for", "with"}
+                  "office", "business", "and", "the", "for", "with",
+                  "high", "public", "private", "international", "global", "national", "local",
+                  "general", "special", "online", "best", "modern", "central", "state", "city",
+                  "town", "govt", "government", "primary", "secondary", "senior", "junior"}
 _TAG_RE = re.compile(r"<(script|style)\b[^>]{0,1000}>.{0,200000}?</\1>|<[^>]{0,2000}>", re.I | re.S)
+_PARKED_RE = re.compile(
+    r"domain is for sale|buy this domain|this domain (?:has )?expired|sedoparking|"
+    r"hugedomains\.com|afternic\.com|dan\.com/buy-domain|account suspended|"
+    r"parked free, courtesy of|this web page is parked",
+    re.I,
+)
 _NOT_THEIRS = set()  # websites owns_site() turned down in this run, for the summary line
 _PAGE_SOCIALS = {}  # contact/about page URL -> its social links, read once by the email crawl (small: no HTML kept)
 
@@ -721,8 +927,11 @@ def owns_site(html, row):
     """False only when the homepage plainly belongs to someone else (see above). True when unsure: no
     page, a page with under 200 characters of text (built by script, or a bot check), or a row with
     neither a phone nor a category."""
-    page = (html or "")[:400_000]
-    text = " ".join(_html.unescape(_TAG_RE.sub(" ", page)).split()).lower()
+    page = (html or "")[:_MAX_HTML_BYTES]
+    stripped = _strip_html_noise_linear(page)
+    text = " ".join(_html.unescape(_TAG_RE.sub(" ", stripped)).split()).lower()
+    if _PARKED_RE.search(text):
+        return False
     if len(text) < 200:
         return True
     digits = re.sub(r"\D", "", row.get("phone") or "")
@@ -730,7 +939,19 @@ def owns_site(html, row):
              if w not in _CATEGORY_STOP}
     if len(digits) < 7 and not stems:
         return True
-    return (len(digits) >= 7 and digits[-7:] in re.sub(r"\D", "", page)) or any(s in text for s in stems)
+    if len(digits) >= 7 and digits[-7:] in re.sub(r"\D", "", stripped):
+        return True
+    if any(re.search(rf"\b{re.escape(s)}", text) for s in stems):
+        return True
+    # If Google Maps gave a wrong/synonym category (e.g. a mismatched primary category), accept when
+    # a distinctive brand token from the business title appears in BOTH its website host and page text.
+    title = (row.get("title") or "").lower()
+    host = _host(row.get("website") or "")
+    if title and host and not is_shared_host(host):
+        brand_words = [w for w in re.findall(r"[a-z]{3,}", title) if w not in _CATEGORY_STOP and w not in _GENERIC_BIZ_WORDS]
+        if any(w in host and re.search(rf"\b{re.escape(w)}", text) for w in brand_words):
+            return True
+    return False
 
 def _not_theirs_note(todo):
     n = sum(r.get("website") in _NOT_THEIRS for r in todo)
@@ -780,7 +1001,7 @@ def enrich_sites(results, find, fields, label, workers=None, browser_sites=False
     for r in results:  # a Facebook or Instagram page in the website slot IS the social profile
         if find is _find_socials and r.get("website") and is_social(r["website"]):
             r.update({k: v for k, v in _find_socials(r["website"]).items() if v})
-    todo = [r for r in results if r.get("website") and not is_social(r["website"])]
+    todo = [r for r in results if r.get("website") and not is_uncrawlable_site(r["website"])]
     _each_site(todo, work, label, workers)
     _not_theirs_note(todo)
     if browser_sites:
@@ -791,6 +1012,8 @@ def enrich_sites(results, find, fields, label, workers=None, browser_sites=False
                 r.update({k: v for k, v in find(rendered["html"]).items() if v})
         _each_site([r for r in todo if not any(r.get(k) for k in fields) and r["website"] not in _NOT_THEIRS],
                    retry, "browser " + label, workers=2)
+    if find is _find_socials:
+        scrub_cross_row_socials(results)
 
 
 # ── Optional ad and tech signals (--tech): who already spends on marketing ──────
@@ -850,15 +1073,25 @@ EMAIL_RE = re.compile(rf"(?<!{_LOCAL}){_LOCAL}+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}}")
 MAILTO_RE = re.compile(r"mailto:([^\"'>\s?]+)", re.I)
 # Bounded quantifiers: a page of repeated "<a " made the unbounded form quadratic (12 s per 100 KB)
 HREF_RE = re.compile(r"<a\s[^>]{0,1000}?href\s*=\s*[\"']([^\"']{1,2000})[\"'][^>]{0,1000}>(.{0,5000}?)</a>", re.I | re.S)
-_JUNK_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".css", ".js")
+_JUNK_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".css", ".js",
+             ".coma", ".comm", ".con", ".cmo", ".woff", ".woff2", ".ttf", ".eot", ".map",
+             ".json", ".xml", ".pdf", ".ico", ".mp4", ".mp3", ".zip")
 _JUNK_DOMAIN = ("example", "sentry", "wixpress", "wix.com", "godaddy", "squarespace", "wordpress",
                 "domain.com", "email.com", "yourdomain", "mysite.com", "schema.org", "w3.org", "sentry.io",
                 # link-in-bio pages and website agencies: their support address is not the business's
                 "linktr.ee", "linkin.bio", "beacons.ai", "officite",
                 # government addresses and marketing or review vendors: not the business's inbox (from PR #46)
-                "gov", "mil", "hubspot", "mailchimp", "constantcontact", "sendgrid", "yext", "birdeye", "podium", "zocdoc")
+                "gov", "mil", "hubspot", "mailchimp", "constantcontact", "sendgrid", "yext", "birdeye", "podium", "zocdoc",
+                # template placeholders, font licenses, staging hosts, builders, typos and big platforms
+                "company.com", "yourgroovydomain.com", "framer.com", "latofonts.com",
+                "mytemp.website", "test.com", "testing.com", "placeholder.com",
+                "yoursite.com", "mywebsite.com", "google.com", "facebook.com",
+                "instagram.com", "youtube.com", "twitter.com", "linkedin.com", "tiktok.com",
+                "gmali.com", "gamil.com", "gmal.com", "gnail.com", "gmaill.com",
+                "yaho.com", "yahooo.com", "outlok.com", "hotmial.com")
 _JUNK_LOCAL = {"name", "email", "user", "you", "someone", "example", "username",
                "youremail", "yourname", "firstname", "lastname", "sample",
+               "infoname", "yourmail", "myemail", "emailid", "mailid", "sampleemail", "testemail", "dummy", "placeholder",
                "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster",
                # abuse and fraud-report inboxes: never a sales contact (phishing@ of a bank's site)
                "abuse", "phishing", "spoof", "spam", "fraud", "dmca", "hostmaster"}
@@ -867,6 +1100,17 @@ _TOKEN = re.compile(r"[0-9a-f]{16,}")  # a 16+ hex local part is a tracking toke
 # A JSON-escaped <, >, ", ' or & glued to the address (">orders@x.com" in page source),
 # which the regex reads as part of the local part: u003eorders@x.com.
 _ESCAPE_PREFIX = re.compile(r"^(?:u00(?:3c|3e|22|27|26))+")
+# Label accidentally glued to the address without a space ("Email-contact@examplebiz.test")
+_LABEL_PREFIX = re.compile(r"^(?:e-?mail|mail|emailid|mailid)[-_]+(?=[a-z0-9]{4,})", re.I)
+
+def _normalize_email(raw):
+    e = _ESCAPE_PREFIX.sub("", urllib.parse.unquote(raw or "").strip().lower())
+    e = e.removeprefix("mailto:").split("?")[0].strip()
+    local, sep, dom = e.partition("@")
+    if sep:
+        local = _LABEL_PREFIX.sub("", local)
+        e = f"{local}@{dom}"
+    return e
 
 def _host(url):
     if not url.startswith(("http://", "https://")):
@@ -900,10 +1144,14 @@ def clean_website(url):
 
 def is_real_email(e):
     """False for anything not worth sending to: a template placeholder (user@domain.com,
-    example@gmail.com), a vendor/boilerplate domain, a no-reply inbox, a tracking token, or an image
-    path that parsed as an address."""
+    example@gmail.com), a vendor/boilerplate domain, a no-reply inbox, a tracking token, a malformed
+    local part (like .+@gmail.com from JS regexes), or an image path that parsed as an address."""
     local, _, dom = e.rpartition("@")
     if not EMAIL_RE.fullmatch(e) or e.endswith(_JUNK_EXT) or _TOKEN.fullmatch(local):
+        return False
+    if not local or local[0] in ".+-" or local[-1] in ".+-" or ".." in local:
+        return False
+    if dom.startswith(".") or dom.endswith(".") or ".." in dom:
         return False
     return local not in _JUNK_LOCAL and not junk_domain(dom)
 
@@ -921,8 +1169,11 @@ def junk_domain(dom, junk=_JUNK_DOMAIN):
 _AT = r"(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\})"
 _DOT = r"(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\}|\s+dot\s+)"
 _TLD = (r"(?:com|net|org|co|io|biz|info|us|uk|ca|au|de|fr|es|it|nl|eu|edu|gov|me|app|dev|"
-        r"shop|online|store|xyz|ai)")
-_DEOBF_RE = re.compile(rf"(?<!{_LOCAL})({_LOCAL}+)\s*{_AT}\s*([A-Za-z0-9.\-]+?)\s*{_DOT}\s*({_TLD})\b", re.I)
+        r"shop|online|store|xyz|ai|in|br|mx|jp|sg|nz|za|ac)")
+_DEOBF_RE = re.compile(
+    rf"(?<!{_LOCAL})({_LOCAL}+)\s*{_AT}\s*([A-Za-z0-9.\-]+?(?:\s*{_DOT}\s*[A-Za-z0-9\-]+)*)\s*{_DOT}\s*({_TLD})\b",
+    re.I,
+)
 
 _CFEMAIL_RE = re.compile(r'data-cfemail="([0-9a-fA-F]+)"|/cdn-cgi/l/email-protection#([0-9a-fA-F]+)')
 
@@ -936,22 +1187,128 @@ def _cf_decode(hexstr):
         return ""
 
 def _on_site(e, site):
-    return bool(site) and (e.endswith("@" + site) or e.endswith("." + site))
+    if not site or is_shared_host(site):
+        return False
+    return e.endswith("@" + site) or e.endswith("." + site)
 
 def extract_emails(html, site_host):
-    """Emails from mailto: links, plain text, obfuscated spans and Cloudflare-protected links, junk
-    dropped, site-domain first, max 3. HTML entities are decoded first, so info&#64;site.com counts."""
+    """Emails from mailto: links, JSON-LD, plain text, obfuscated spans and Cloudflare-protected links,
+    with script/style/comment/agency-credit noise stripped, junk dropped, site-domain first, max 3."""
     site = _host(site_host or "")
-    text = _html.unescape(html or "")[:400_000]
+    raw = (html or "")[:_MAX_HTML_BYTES]
+    jsonld_emails = [m for blk in _JSONLD_BLOCK_RE.findall(raw) for m in _JSONLD_EMAIL_RE.findall(blk)]
+    text = _html.unescape(_clean_html_for_extraction(raw))
     found = []
-    deobf = [f"{m[0]}@{m[1]}.{m[2]}" for m in _DEOBF_RE.findall(text)]
+    deobf = [f"{m[0]}@{re.sub(_DOT, '.', m[1], flags=re.I).replace(' ', '')}.{m[2]}" for m in _DEOBF_RE.findall(text)]
     deobf += [_cf_decode(a or b) for a, b in _CFEMAIL_RE.findall(text)]
-    for e in MAILTO_RE.findall(text) + EMAIL_RE.findall(text) + deobf:
-        e = _ESCAPE_PREFIX.sub("", urllib.parse.unquote(e).strip().lower())
+    for e in MAILTO_RE.findall(text) + jsonld_emails + EMAIL_RE.findall(text) + deobf:
+        e = _normalize_email(e)
         if not is_real_email(e) or e in found:
             continue
         found.append(e)
     return sorted(found, key=lambda e: not _on_site(e, site))[:3]
+
+
+_WA_RE = re.compile(
+    r'href=["\'](?:https?://(?:api\.)?whatsapp\.com/send\?phone=|https?://wa\.me/)([^"\'?&]+)["\']',
+    re.I)
+_TEL_RE = re.compile(r'href=["\']tel:([^"\'?&]+)["\']', re.I)
+_JUNK_PHONES = {"0123456789", "1234567890", "0000000000", "1111111111", "9999999999"}
+
+
+def _is_valid_phone_digits(digits):
+    if not (7 <= len(digits) <= 16):
+        return False
+    if len(set(digits)) <= 2:  # e.g. 0000000000 or 9999999999
+        return False
+    return digits[-10:] not in _JUNK_PHONES
+
+
+def extract_phone(html):
+    """Extract phone and WhatsApp from HTML anchor links (excluding scripts/styles/agency credits).
+
+    Returns (phone, whatsapp):
+      - whatsapp  is set (and phone is blank) when the source is a wa.me / WhatsApp link.
+      - phone     is set (and whatsapp is blank) when the source is a tel: link.
+      - Both are formatted as E.164 strings with a leading '+' (preventing Excel scientific notation).
+    """
+    cleaned = _clean_html_for_extraction(html)
+    for m in _WA_RE.finditer(cleaned):
+        raw = urllib.parse.unquote(m.group(1)).strip()
+        clean = re.sub(r"[^\d+]", "", raw)
+        digits = clean.lstrip("+")
+        if _is_valid_phone_digits(digits):
+            return "", f"+{digits}"
+    for m in _TEL_RE.finditer(cleaned):
+        raw = urllib.parse.unquote(m.group(1)).strip()
+        clean = re.sub(r"[^\d+]", "", raw)
+        digits = clean.lstrip("+")
+        if _is_valid_phone_digits(digits):
+            return f"+{digits}" if clean.startswith("+") else clean, ""
+    return "", ""
+
+
+_SCRIPT_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.S | re.I)
+
+
+def _strip_noise(html):
+    """Remove <script> and <style> blocks before regex scanning.
+    Reduces false-positive emails and speeds up large pages."""
+    return _SCRIPT_RE.sub("", html) if html else ""
+
+
+def fetch_neighborhoods(city, grid_n=6):
+    """Sample the city with a reverse-geocode grid to collect suburb/neighbourhood names.
+
+    Sends grid_n x grid_n reverse-geocode requests across the city's bounding box
+    (one per second per Nominatim policy). Returns a deduplicated list of place names
+    that can be used as per-neighbourhood keywords instead of a blind --grid run.
+    For most large cities, grid_n=6 (36 requests ≈ 36 s) returns 15–40 unique areas."""
+    q = urllib.parse.urlencode({"format": "json", "limit": 1, "q": city})
+    url = f"https://nominatim.openstreetmap.org/search?{q}"
+    r = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            hits = json.loads(resp.read())
+        time.sleep(1)
+        if not hits:
+            return []
+        bbox = hits[0].get("boundingbox")  # [south, north, west, east]
+        if not bbox:
+            return []
+
+        s, n_b, w, e = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        dlat, dlon = (n_b - s) / grid_n, (e - w) / grid_n
+        names_seen, names = set(), []
+
+        for i in range(grid_n):
+            for j in range(grid_n):
+                lat = s + (i + 0.5) * dlat
+                lon = w + (j + 0.5) * dlon
+                q_rev = urllib.parse.urlencode({
+                    "format": "json", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}",
+                    "addressdetails": 1, "zoom": 14,
+                })
+                url_rev = f"https://nominatim.openstreetmap.org/reverse?{q_rev}"
+                r_rev = urllib.request.Request(url_rev, headers={"User-Agent": UA})
+                try:
+                    with urllib.request.urlopen(r_rev, timeout=30) as resp_rev:
+                        result = json.loads(resp_rev.read())
+                    time.sleep(1)
+                    addr = result.get("address", {})
+                    for key in ("suburb", "neighbourhood", "quarter",
+                                "city_district", "county", "town"):
+                        name = addr.get(key, "").strip()
+                        if name and name.lower() not in names_seen:
+                            names_seen.add(name.lower())
+                            names.append(name)
+                            break
+                except Exception:
+                    pass
+        return names
+    except Exception as e:
+        print(f"  (neighborhood fetch failed: {e})", file=sys.stderr)
+        return []
 
 # Contact pages hold the address far more often than about or location pages, and only 3 pages are
 # read, so they go first: a site linking /about-us, /about-us/ and a location page before /contact-us
@@ -959,16 +1316,53 @@ def extract_emails(html, site_host):
 _CONTACT_RANK = (re.compile(r"contact|kontakt|impressum", re.I), re.compile(r"about|team|staff", re.I),
                  re.compile(r"support|location", re.I))
 
+_TRIVIAL_PATH = {"", "en", "in", "us", "uk", "de", "fr", "es", "en-us", "en-in", "en-gb",
+                 "home", "index", "index.html", "index.htm", "index.php", "main", "welcome"}
+
+def _path_segments(url):
+    try:
+        path = urllib.parse.urlsplit(url if "://" in url else "http://" + url).path
+    except ValueError:
+        return []
+    return [s for s in path.split("/") if s]
+
+def is_subpage_url(url):
+    """True when the URL points to a specific branch/sub-site path (e.g. chain.com/city/branch or
+    sites.google.com/view/my-business) rather than a domain root."""
+    segs = _path_segments(url)
+    if not segs:
+        return False
+    if len(segs) == 1 and segs[0].lower() in _TRIVIAL_PATH:
+        return False
+    return True
+
+def _scope_prefix(base_url):
+    """For shared hosts (sites.google.com/view/foo) and branch subpages, the path prefix that
+    contact_links must stay within so a branch never jumps to the corporate root or another branch."""
+    segs = _path_segments(base_url)
+    if not segs:
+        return ""
+    h = _host(base_url)
+    if h == "sites.google.com" and len(segs) >= 2 and segs[0].lower() in ("view", "site"):
+        return "/" + "/".join(segs[:2]).lower()
+    if is_shared_host(base_url):
+        return "/" + segs[0].lower()
+    if is_subpage_url(base_url):
+        return "/" + "/".join(segs).lower()
+    return ""
+
 def contact_links(html, base_url):
     """Up to 3 same-site contact/about URLs: discovered links by rank (contact, then about and team,
     then support and locations; page order within a rank), then fixed fallbacks. One page counts once,
-    with or without www. and a trailing slash."""
+    with or without www. and a trailing slash. Branch subpages and shared hosts stay inside their own
+    path prefix and never jump to root /contact."""
     if not base_url.startswith(("http://", "https://")):
         base_url = "http://" + base_url
     host, out, seen, found = _host(base_url), [], set(), []
     if not host:  # malformed or empty website: nothing to join the paths onto
         return out
-    for href, text in HREF_RE.findall(html or ""):
+    prefix = _scope_prefix(base_url)
+    for href, text in HREF_RE.findall(_clean_html_for_extraction(html or "")):
         rank = next((i for i, rx in enumerate(_CONTACT_RANK) if rx.search(href + " " + text)), None)
         if rank is None:
             continue
@@ -976,15 +1370,345 @@ def contact_links(html, base_url):
             url = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, href.strip()))[0]
         except ValueError:  # a malformed href on the page
             continue
-        if url.startswith(("http://", "https://")) and _host(url) == host:
-            found.append((rank, url))
-    fallbacks = [urllib.parse.urljoin(base_url, p) for p in ("/contact", "/contact-us", "/about", "/about-us")]
+        if not (url.startswith(("http://", "https://")) and _host(url) == host):
+            continue
+        if prefix:
+            u_path = (urllib.parse.urlsplit(url).path or "").lower().rstrip("/")
+            if not (u_path == prefix or u_path.startswith(prefix + "/")):
+                continue
+        found.append((rank, url))
+    fallbacks = [] if prefix else [urllib.parse.urljoin(base_url, p) for p in ("/contact", "/contact-us", "/about", "/about-us")]
     for url in [u for _, u in sorted(found, key=lambda f: f[0])] + fallbacks:  # sorted() keeps page order in a rank
         key = re.sub(r"^https?://(?:www\.)?", "", url).rstrip("/").lower()
         if len(out) < 3 and key not in seen:
             seen.add(key)
             out.append(url)
     return out
+
+
+# ── Business-to-email affinity & cross-row poisoning scrubber ───────────────────
+_FREE_MAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "yahoo.co.in", "yahoo.in",
+    "ymail.com", "outlook.com", "hotmail.com", "hotmail.co.uk", "live.com", "msn.com",
+    "icloud.com", "me.com", "protonmail.com", "proton.me", "aol.com", "mail.com", "gmx.com",
+}
+_GENERIC_BIZ_WORDS = {
+    "store", "shop", "service", "services", "company", "agency", "business", "clinic", "hospital",
+    "hotel", "restaurant", "cafe", "bakery", "salon", "dental", "plumbing", "center", "centre",
+    "branch", "group", "trust", "foundation", "institute", "global", "world", "modern", "new",
+    "best", "public", "high", "international", "local", "national", "general", "special", "north",
+    "south", "east", "west", "city", "town", "village", "road", "street", "avenue", "suite",
+    "floor", "block", "sector", "main", "near", "old", "the", "and", "for", "with", "pvt", "ltd",
+    "llc", "inc", "corp", "info", "contact", "admin", "enquiry", "inquiry", "hello", "office",
+    "mail", "support", "help", "team", "careers", "jobs", "www", "com", "org", "net", "edu",
+    "gov", "site", "web", "online", "prep", "junior", "senior", "learning", "early", "care",
+    "education", "educational", "institutions", "institution", "college", "university",
+}
+_VENDOR_DOMAIN_HINTS = (
+    "solutions", "infotech", "tech", "digital", "studio", "agency", "design", "designs",
+    "media", "soft", "software", "systems", "labs", "rewards", "fonts", "themes",
+    "templates", "hosting", "webdesign", "websolutions", "marketing", "seo", "startup",
+    "developers", "developer", "creative", "consulting", "consultancy", "builders",
+    "wordpress", "elementor", "framer",
+)
+_AGENCY_LOCAL_HINTS = (
+    "webdesign", "startup", "digital", "agency", "developer", "developers", "webdev",
+    "wordpress", "theme", "template", "seo", "infotech", "websolutions",
+)
+_OTHER_BUSINESS_DOMAIN_HINTS = (
+    "clinic", "dental", "plumbing", "bakery", "hotel", "restaurant", "salon", "roofing",
+    "hvac", "realtor", "auto", "fitness", "lawfirm", "college", "institute",
+)
+_HIGH_PRIORITY_LOCALS = {
+    "info", "contact", "contactus", "hello", "sales", "enquiry", "enquiries", "inquiry",
+    "inquiries", "admin", "office", "bookings", "booking", "appointments", "reception",
+    "frontdesk", "desk", "owner", "founder", "director", "manager", "helpdesk", "connect",
+    "general", "team", "coordinator",
+}
+_LOW_PRIORITY_LOCALS = {
+    "careers", "career", "jobs", "job", "hr", "recruitment", "hiring", "accounts",
+    "account", "billing", "finance", "invoice", "techsupport", "it", "webmaster", "feedback",
+    "press", "media", "legal", "privacy", "security", "compliance", "grievance", "unsubscribe",
+    "marketing",
+}
+
+def _distinctive_tokens(text):
+    words = re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+    return {w for w in words if w not in _GENERIC_BIZ_WORDS and not w.isdigit()}
+
+def _title_acronym(title):
+    base = re.split(r"[-|,()]|\b(?:in|at)\b", (title or ""), maxsplit=1, flags=re.I)[0]
+    words = re.findall(r"[a-z]+", base.lower())
+    if len(words) < 3:
+        return ""
+    return "".join(w[0] for w in words if w not in ("the", "and", "of", "in", "at"))
+
+def _host_brand_label(host):
+    if not host or is_shared_host(host):
+        return ""
+    parts = [p for p in host.lower().split(".") if p and p != "www"]
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "edu", "ac", "gov", "res"):
+        return parts[-3]
+    return parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+
+def _row_brand_tokens(row):
+    title = row.get("title") or ""
+    site = _host(row.get("website") or "")
+    tokens = _distinctive_tokens(title)
+    if site and not is_shared_host(site):
+        label = _host_brand_label(site)
+        if len(label) >= 3 and label not in _GENERIC_BIZ_WORDS:
+            tokens.add(label)
+        # Extract tokens from domain labels excluding the TLD itself
+        parts = [p for p in site.split(".") if p and p != "www"]
+        host_body = " ".join(parts[:-1]) if len(parts) >= 2 else site
+        tokens |= _distinctive_tokens(re.sub(r"[-.]", " ", host_body))
+    acr = _title_acronym(title)
+    if len(acr) >= 3:
+        tokens.add(acr)
+    return tokens
+
+def _row_branch_tokens(row):
+    """Locality / branch tokens from the URL path and trailing title/address segments."""
+    tokens = set()
+    for seg in _path_segments(row.get("website") or ""):
+        tokens |= _distinctive_tokens(re.sub(r"[-_]", " ", seg))
+    title = row.get("title") or ""
+    # Parts after '-', '|', ',' or 'in ' in the title often name the specific branch/locality
+    for part in re.split(r"[-|,]|\bin\b", title, flags=re.I)[1:]:
+        tokens |= _distinctive_tokens(part)
+    return tokens
+
+def _matches_tokens(haystack, tokens):
+    h = (haystack or "").lower()
+    if not h or not tokens:
+        return False
+    return any(t in h for t in tokens if len(t) >= 3)
+
+def _email_role_rank(local):
+    """0 = high-priority outreach inbox, 1 = normal, 2 = low-priority (careers/hr/billing)."""
+    head = re.split(r"[._+-]", (local or "").lower())[0]
+    if head in _HIGH_PRIORITY_LOCALS:
+        return 0
+    if head in _LOW_PRIORITY_LOCALS:
+        return 2
+    return 1
+
+def filter_emails_for_row(emails, row):
+    """Filter and rank candidate emails for a specific business row so copied-template emails,
+    third-party vendor/agency emails and unrelated foreign domains are dropped before saving."""
+    if not emails:
+        return []
+    # Deduplicate, normalize glued labels (e.g. email-foo@gmail.com) and re-check syntactic/junk validity
+    clean = []
+    for e in emails:
+        e = _normalize_email(e)
+        if e and is_real_email(e) and e not in clean:
+            clean.append(e)
+    if not clean:
+        return []
+
+    title = (row.get("title") or "").strip()
+    site = _host(row.get("website") or "")
+    # Synthetic unit-test rows with no title keep backwards-compatible own-domain-first ranking.
+    if not title:
+        return sorted(clean, key=lambda e: not _on_site(e, site))[:3]
+
+    brand_tokens = _row_brand_tokens(row)
+    branch_tokens = _row_branch_tokens(row)
+    title_l = title.lower()
+    cat_l = (row.get("category") or "").lower()
+    own_label = _host_brand_label(site)
+
+    own_emails = [e for e in clean if _on_site(e, site)]
+    brand_custom = []
+    free_emails = []
+    other_custom = []
+
+    for e in clean:
+        if e in own_emails:
+            continue
+        local, _, dom = e.rpartition("@")
+        dom_label = _host_brand_label(dom)
+        if dom in _FREE_MAIL_DOMAINS:
+            # Drop web-agency/developer free-mail unless its local part actually matches this business
+            if (any(h in local for h in _AGENCY_LOCAL_HINTS)
+                    and not _matches_tokens(local, brand_tokens)
+                    and not any(h in title_l or h in cat_l for h in _AGENCY_LOCAL_HINTS)):
+                continue
+            free_emails.append(e)
+        else:
+            same_brand = (
+                (own_label and dom_label and (own_label == dom_label or (len(own_label) >= 5 and own_label in dom) or (len(dom_label) >= 5 and dom_label in site)))
+                or _matches_tokens(dom, brand_tokens)
+                or _matches_tokens(local, brand_tokens)
+            )
+            if same_brand:
+                brand_custom.append(e)
+            else:
+                other_custom.append(e)
+
+    # If one email on a custom domain matched the business/branch (e.g. vi-panathur.support@vgos.org),
+    # other emails on that same verified custom domain (e.g. info@vgos.org) belong to the same org too.
+    verified_domains = {e.rpartition("@")[2] for e in brand_custom}
+    if verified_domains and other_custom:
+        promoted = [e for e in other_custom if e.rpartition("@")[2] in verified_domains]
+        brand_custom.extend(promoted)
+        other_custom = [e for e in other_custom if e not in promoted]
+
+    # Decide which tiers to keep:
+    # 1. If we already have own-domain or brand-matching custom emails, drop unrelated foreign custom
+    #    domains (copied templates, web agencies, typos) AND drop unrelated personal free-mail.
+    kept = []
+    if own_emails or brand_custom:
+        kept.extend(own_emails)
+        kept.extend(brand_custom)
+        # Keep free-mail alongside custom-domain ONLY if it clearly names this business or branch
+        for e in free_emails:
+            local = e.rpartition("@")[0]
+            if _matches_tokens(local, brand_tokens) or _matches_tokens(local, branch_tokens):
+                kept.append(e)
+    else:
+        kept.extend(free_emails)
+        # No own-domain or brand-matching email: scrutinize foreign custom domains strictly
+        for e in other_custom:
+            local, _, dom = e.rpartition("@")
+            # Drop vendor/agency/tech domains unless the business itself is in that trade
+            if any(h in dom for h in _VENDOR_DOMAIN_HINTS) and not any(h in title_l or h in cat_l for h in _VENDOR_DOMAIN_HINTS):
+                continue
+            # Drop another business's copied-template domain when there is zero brand overlap
+            if any(h in dom for h in _OTHER_BUSINESS_DOMAIN_HINTS):
+                continue
+            kept.append(e)
+
+    def sort_key(e):
+        local, _, dom = e.rpartition("@")
+        is_own = _on_site(e, site)
+        is_brand = e in brand_custom
+        branch_hit = _matches_tokens(local, branch_tokens)
+        role_rank = _email_role_rank(local)
+        # Branch-specific match on a subpage beats generic corporate inbox; own/brand beats free-mail;
+        # outreach roles (info/contact/sales) beat careers/hr/billing.
+        return (
+            0 if (branch_hit and is_subpage_url(row.get("website") or "")) else 1,
+            0 if is_own else (1 if is_brand else 2),
+            0 if branch_hit else 1,
+            role_rank,
+        )
+
+    return sorted(dict.fromkeys(kept), key=sort_key)[:3]
+
+def _share_brand(rows_group):
+    """True when a group of rows belong to the same chain/organization (share a distinctive brand token)."""
+    token_sets = [_distinctive_tokens(r.get("title") or "") for r in rows_group if (r.get("title") or "").strip()]
+    if len(token_sets) < 2:
+        return True
+    common = set.intersection(*token_sets)
+    return bool(common)
+
+def scrub_cross_row_emails(results):
+    """Remove emails that leaked across unrelated businesses (web agencies, copied templates) or
+    personal free-mail addresses that bled across 3+ distinct branch URLs."""
+    by_email = {}
+    for r in results:
+        raw = r.get("emails") or ""
+        if not raw:
+            continue
+        for e in [x.strip().lower() for x in raw.split(",") if x.strip()]:
+            by_email.setdefault(e, []).append(r)
+
+    drop_map = {}  # id(row) -> set of emails to drop
+    for e, group in by_email.items():
+        if len(group) < 2:
+            continue
+        named = [r for r in group if (r.get("title") or "").strip()]
+        if len(named) < 2:
+            continue
+        hosts = {_host(r.get("website") or "") for r in named if _host(r.get("website") or "")}
+        urls = {re.sub(r"^https?://(?:www\.)?", "", (r.get("website") or "")).rstrip("/").lower()
+                for r in named if r.get("website")}
+        local, _, dom = e.rpartition("@")
+
+        # 1. Cross-host poisoning: same email on >=2 different website hosts with unrelated business names
+        if len(hosts) >= 2 and not _share_brand(named):
+            for r in named:
+                site = _host(r.get("website") or "")
+                tokens = _row_brand_tokens(r)
+                # Keep the email on rows where it clearly belongs to this business (own domain or
+                # brand match), and drop it from copycat/unrelated rows.
+                if _on_site(e, site) or (dom not in _FREE_MAIL_DOMAINS and (_matches_tokens(dom, tokens) or _matches_tokens(local, tokens))):
+                    continue
+                drop_map.setdefault(id(r), set()).add(e)
+            continue
+
+        # 2. Cross-branch free-mail bleed: personal gmail/yahoo/etc. appearing on 3+ distinct URLs
+        #    whose local part doesn't match the shared chain name.
+        if dom in _FREE_MAIL_DOMAINS and len(urls) >= 3:
+            common_brand = set.intersection(*[_distinctive_tokens(r.get("title") or "") for r in named]) if named else set()
+            host_labels = {_host_brand_label(h) for h in hosts if _host_brand_label(h)}
+            chain_tokens = common_brand | host_labels
+            if not _matches_tokens(local, chain_tokens):
+                for r in named:
+                    drop_map.setdefault(id(r), set()).add(e)
+
+    removed = 0
+    for r in results:
+        bad = drop_map.get(id(r))
+        if not bad:
+            continue
+        kept = [x.strip() for x in (r.get("emails") or "").split(",") if x.strip() and x.strip().lower() not in bad]
+        removed += len([x for x in (r.get("emails") or "").split(",") if x.strip()]) - len(kept)
+        r["emails"] = ", ".join(kept)
+    return removed
+
+def scrub_cross_row_socials(results):
+    """Drop social links that leaked across >=2 unrelated businesses on different website hosts
+    (e.g. a web design agency's Instagram/Facebook or template placeholder)."""
+    removed = 0
+    for col in SOCIAL_FIELDS:
+        by_val = {}
+        for r in results:
+            v = (r.get(col) or "").strip()
+            if v:
+                by_val.setdefault(v.lower(), []).append(r)
+        for v, group in by_val.items():
+            named = [r for r in group if (r.get("title") or "").strip()]
+            hosts = {_host(r.get("website") or "") for r in named if _host(r.get("website") or "")}
+            if len(hosts) >= 2 and not _share_brand(named):
+                for r in named:
+                    tokens = _row_brand_tokens(r)
+                    if not _matches_tokens(v, tokens):
+                        r[col] = ""
+                        removed += 1
+    return removed
+
+def clean_rows_contacts(results):
+    """Re-validate and scrub emails and socials across an existing list of business rows (e.g. loaded
+    from a previously scraped CSV). Returns (emails_removed, socials_removed)."""
+    em_removed = 0
+    for r in results:
+        w = r.get("website") or ""
+        raw_em = [x.strip() for x in (r.get("emails") or "").split(",") if x.strip()]
+        if raw_em:
+            if w and is_uncrawlable_site(w):
+                em_removed += len(raw_em)
+                r["emails"] = ""
+            else:
+                filtered = filter_emails_for_row(raw_em, r)
+                em_removed += len(raw_em) - len(filtered)
+                r["emails"] = ", ".join(filtered)
+    em_removed += scrub_cross_row_emails(results)
+    soc_removed = 0
+    for r in results:
+        for col in SOCIAL_FIELDS:
+            v = (r.get(col) or "").strip()
+            if v:
+                cleaned = _find_socials(v).get(col, "")
+                if not cleaned:
+                    r[col] = ""
+                    soc_removed += 1
+    soc_removed += scrub_cross_row_socials(results)
+    return em_removed, soc_removed
 
 def _own(found, site):
     """True when the list (site-domain first, see extract_emails) holds an address on the site's own domain."""
@@ -996,7 +1720,9 @@ def _add_emails(found, html, site):
 
 def enrich_emails(results, deep=True, workers=None, browser_sites=False):
     """Finish all HTTP email lookups before bounded browser retries for still-empty rows. The contact
-    crawl goes on until an address on the site's own domain turns up: a gmail on the homepage is not the end."""
+    crawl goes on until an address on the site's own domain turns up on root sites; branch subpages
+    and shared hosts stop as soon as their own page yields an address so they never pull another
+    branch's email from the parent site."""
     def work(r):
         site = r["website"]
         home = _fetch_cached(site)
@@ -1007,7 +1733,9 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
             r["emails"] = ""
             return
         found = extract_emails(home, site)
-        if deep and home and not _own(found, site):
+        subpage = is_subpage_url(site) or is_shared_host(site)
+        should_crawl = deep and home and (not found if subpage else not _own(found, site))
+        if should_crawl:
             # The (at most 3) contact pages are fetched at once: one at a time, a slow site's chain set
             # the pace of the whole pass (7.6 s for one site in a benchmark, 2 s for the rest).
             links = contact_links(home, site)
@@ -1017,11 +1745,11 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
                 if html:  # a failed fetch is not kept: the socials pass may try the page again
                     _PAGE_SOCIALS[u] = _find_socials(html)
             for html in pages:  # same result as one at a time: merged in order until an own-domain address
-                if _own(found, site):
+                if _own(found, site) or (subpage and found):
                     break
                 found = _add_emails(found, html, site)
-        r["emails"] = ", ".join(found)
-    todo = [r for r in results if r.get("website") and not r.get("emails") and not is_social(r["website"])]
+        r["emails"] = ", ".join(filter_emails_for_row(found, r))
+    todo = [r for r in results if r.get("website") and not r.get("emails") and not is_uncrawlable_site(r["website"])]
     _each_site(todo, work, "emails", workers)
     _not_theirs_note(todo)
     if browser_sites:
@@ -1033,18 +1761,20 @@ def enrich_emails(results, deep=True, workers=None, browser_sites=False):
             if not owns_site(home, r):
                 return
             found = extract_emails(home, site)
-            if deep and home:
+            subpage = is_subpage_url(site) or is_shared_host(site)
+            if deep and home and (not found if subpage else not _own(found, site)):
                 for url in contact_links(home, site):
-                    if _own(found, site):
+                    if _own(found, site) or (subpage and found):
                         break
                     contact = _render_site(url)
                     if contact["status"] == "budget_exhausted":
                         _set_fetch_status(r, "budget_exhausted")
                         break
                     found = _add_emails(found, contact["html"], site)
-            r["emails"] = ", ".join(found)
+            r["emails"] = ", ".join(filter_emails_for_row(found, r))
         _each_site([r for r in todo if not r.get("emails") and r["website"] not in _NOT_THEIRS],
                    retry, "browser emails", workers=2)
+    scrub_cross_row_emails(results)
 
 
 # ── Optional email domain check (--verify-emails): can the domain receive mail, and who hosts it ──
@@ -1194,6 +1924,9 @@ def main():
     ap.add_argument("--country", metavar="XX",
                     help="country Google ranks and formats results for, 2 letters (default: the country "
                          "of your IP address; e.g. us, de, br)")
+    ap.add_argument("--maps-only", action="store_true",
+                    help="scrape Google Maps / grid listings only and skip all website crawling "
+                         "(emails, socials, tech). Run scripts/enrich.py afterwards to deep-crawl websites.")
     ap.add_argument("--no-email", dest="email", action="store_false", default=True,
                     help="skip the website crawl for emails (emails are on by default)")
     ap.add_argument("--no-deep-emails", dest="deep_emails", action="store_false",
@@ -1244,6 +1977,11 @@ def main():
                    help="drop places already in this earlier results file (.csv or .json); repeatable")
     f.add_argument("--limit", type=int, metavar="N", help="stop at N rows after filtering")
     a = ap.parse_args()
+    if a.maps_only:
+        a.email = False
+        a.socials = False
+        a.tech = False
+        a.verify_emails = False
     if a.browser_sites:
         try:
             _web().check_available()
