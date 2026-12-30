@@ -24,6 +24,15 @@ services:
       # Kit 1.x's jobs and results, read-only: the engine imports them once, on its first start
       # (engine/jobs.py import_kit1). On a new install this volume is empty.
       - gmaps_data:/kit/.engine/kit1:ro
+    healthcheck:
+      # Polls the jobs list endpoint; marks the container healthy once the engine is accepting
+      # requests. start_period gives the Playwright driver time to download on first start.
+      # After this, 'docker compose up --wait' blocks until the engine is truly ready.
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/v1/jobs > /dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
 
   # Kit 1.x ran a web front (nginx) under this name, which holds the port. Zero copies here makes
   # `docker compose up -d` remove it on the update from 1.x; nothing is downloaded or started.
