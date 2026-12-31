@@ -1948,6 +1948,10 @@ def main():
                          "(raise --max-time for many places); adds user_reviews and reviews_per_rating")
     ap.add_argument("--out", default=None, help="output file path (default: results-<id>.csv). "
                     "The extension picks the format: .csv (default) or .json")
+    ap.add_argument("--mode", choices=("all", "missing"), default="all",
+                    help="all (default): full re-run, overwrites --out; "
+                         "missing: if --out exists, keep all existing rows intact and only add "
+                         "(and enrich) newly discovered places")
     ap.add_argument("--json", action="store_true", help="write JSON instead of the default CSV")
     ap.add_argument("--full", action="store_true", help="keep ALL raw columns (default: lean lead fields)")
     ap.add_argument("--fields", help="comma-separated columns to keep (overrides the default lead set)")
@@ -2036,6 +2040,16 @@ def main():
         excluded = [r for p in a.exclude or [] for r in load_rows(p)]
     except (OSError, ValueError) as e:
         sys.exit(f"✗ Cannot read --exclude file: {e}")
+
+    existing_rows = []
+    if a.mode == "missing" and a.out and os.path.exists(a.out):
+        try:
+            existing_rows = load_rows(a.out)
+            excluded = excluded + existing_rows
+            print(f"ℹ --mode missing: loaded {len(existing_rows)} existing row(s) from {a.out}; "
+                  f"they will be kept untouched and skipped during enrichment.")
+        except (OSError, ValueError) as e:
+            sys.exit(f"✗ Cannot read existing --out file for --mode missing: {e}")
 
     # --- WARN, don't block: flag high-volume jobs (proceed anyway) ---
     if a.deep_scan:
@@ -2175,6 +2189,17 @@ def main():
         print(f"  Meta Pixel or Google Ads tag on {ads}/{len(rows)} websites; "
               f"rows sorted by intent_score (highest first)")
     results = [{k: r.get(k, "") for k in fields} for r in rows]
+    if existing_rows:
+        # Preserve existing columns & rows untouched when merging in --mode missing
+        merged_fields = list(existing_rows[0].keys())
+        for c in fields:
+            if c not in merged_fields:
+                merged_fields.append(c)
+        fields = merged_fields
+        results = [{k: r.get(k, "") for k in fields} for r in existing_rows] + [
+            {k: r.get(k, "") for k in fields} for r in results
+        ]
+        print(f"  merged {len(rows)} new row(s) with {len(existing_rows)} existing row(s) → {len(results)} total")
 
     # Default output is a CSV file (opens in Excel / Google Sheets). Use --json (or a .json --out path) for JSON.
     as_json = a.json or (a.out and a.out.lower().endswith(".json"))

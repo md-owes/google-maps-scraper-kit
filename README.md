@@ -603,6 +603,9 @@ python3 scripts/send_outreach.py \
   --limit 25 --min-delay 30 --max-delay 60 --log outreach_sent.json
 ```
 
+**`scripts/scrape.py` re-run mode:**
+- `--mode {all,missing}`: `all` (default) does a full re-run and overwrites `--out`; `missing` keeps all existing rows in `--out` intact, deduplicates newly scraped places against them, only enriches newly discovered rows, and merges them into `--out`
+
 **`scripts/enrich.py` flags:**
 - `--in FILE` (required): input CSV or JSON from `scripts/scrape.py`
 - `--out FILE`: output CSV or JSON (default: `<stem>_enriched.csv`)
